@@ -2,8 +2,10 @@ name: Daily Keepalive Commit
 
 on:
   schedule:
-    # 12:40 Asia/Bangkok (UTC+7)
-    - cron: "40 5 * * *"
+    # 07:17, 13:23, and 19:37 Asia/Jakarta (UTC+7) — same date in both UTC & WIB
+    - cron: "17 0 * * *"
+    - cron: "23 6 * * *"
+    - cron: "37 12 * * *"
   workflow_dispatch:
 
 permissions:
@@ -16,18 +18,36 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 30
+
+      - name: Check if already committed today
+        id: check
+        run: |
+          TODAY_UTC=$(date -u '+%Y-%m-%d')
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            if TZ=UTC git log -n 20 --grep="^chore: daily activity update" --format="%cd" --date=format-local:"%Y-%m-%d" | grep -qx "$TODAY_UTC"; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Daily activity already committed for $TODAY_UTC (UTC). Skipping."
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
 
       - name: Update daily activity marker
+        if: steps.check.outputs.skip != 'true'
         run: |
           mkdir -p .github
           echo "Last automated activity: $(date -u '+%Y-%m-%dT%H:%M:%SZ')" > .github/daily-activity.md
 
       - name: Commit daily activity marker
+        if: steps.check.outputs.skip != 'true'
         run: |
           git config user.name "rhellokitty"
           git config user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
           git add .github/daily-activity.md
           git diff --cached --quiet || git commit -m "chore: daily activity update"
+          git pull --rebase origin main
           git push
 
 
