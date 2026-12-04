@@ -2,7 +2,8 @@ name: Daily Keepalive Commit
 
 on:
   schedule:
-    # 07:17, 13:23, and 19:37 Asia/Jakarta (UTC+7) — same date in both UTC & WIB
+    # 00:05, 07:17, 13:23, and 19:37 Asia/Jakarta (UTC+7)
+    - cron: "5 17 * * *"
     - cron: "17 0 * * *"
     - cron: "23 6 * * *"
     - cron: "37 12 * * *"
@@ -19,36 +20,79 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 30
+          fetch-depth: 100
 
-      - name: Check if already committed today
-        id: check
+      - name: Backfill missed days and update daily activity
         run: |
-          TODAY_UTC=$(date -u '+%Y-%m-%d')
-          if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
-            if TZ=UTC git log -n 20 --grep="^chore: daily activity update" --format="%cd" --date=format-local:"%Y-%m-%d" | grep -qx "$TODAY_UTC"; then
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "Daily activity already committed for $TODAY_UTC (UTC). Skipping."
-              exit 0
-            fi
-          fi
-          echo "skip=false" >> "$GITHUB_OUTPUT"
+          python3 - <<'EOF'
+          import os
+          import subprocess
+          from datetime import datetime, timedelta, timezone
 
-      - name: Update daily activity marker
-        if: steps.check.outputs.skip != 'true'
-        run: |
-          mkdir -p .github
-          echo "Last automated activity: $(date -u '+%Y-%m-%dT%H:%M:%SZ')" > .github/daily-activity.md
+          BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+          WIB = timezone(timedelta(hours=7))
 
-      - name: Commit daily activity marker
-        if: steps.check.outputs.skip != 'true'
-        run: |
-          git config user.name "rhellokitty"
-          git config user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
-          git add .github/daily-activity.md
-          git diff --cached --quiet || git commit -m "chore: daily activity update"
-          git pull --rebase origin main
-          git push
+          def run(cmd, env=None):
+              return subprocess.run(cmd, check=True, text=True, capture_output=True, env=env)
+
+          run(["git", "config", "user.name", "rhellokitty"])
+          actor_id = "${{ github.actor_id }}" or "142006658"
+          actor = "${{ github.actor }}" or "rhellokitty"
+          run(["git", "config", "user.email", f"{actor_id}+{actor}@users.noreply.github.com"])
+
+          log_out = run(["git", "log", "-n", "100", "--format=%aI|%ae"]).stdout.splitlines()
+          utc_dates = set()
+          wib_dates = set()
+          for line in log_out:
+              if "|" not in line:
+                  continue
+              date_str, email = line.split("|", 1)
+              if email.strip() == BOT_EMAIL:
+                  continue
+              dt = datetime.fromisoformat(date_str.strip())
+              utc_dates.add(dt.astimezone(timezone.utc).date())
+              wib_dates.add(dt.astimezone(WIB).date())
+
+          now_utc = datetime.now(timezone.utc)
+          now_wib = now_utc.astimezone(WIB)
+          today_utc = now_utc.date()
+          today_wib = now_wib.date()
+
+          created = 0
+          # Auto-backfill any missing days in the last 14 days (strictly before today_wib and today_utc)
+          earliest_today = min(today_utc, today_wib)
+          for offset in range(14, 0, -1):
+              day = earliest_today - timedelta(days=offset)
+              if day not in utc_dates or day not in wib_dates:
+                  ts = f"{day.isoformat()}T12:40:00+07:00"
+                  env = os.environ.copy()
+                  env["GIT_AUTHOR_DATE"] = ts
+                  env["GIT_COMMITTER_DATE"] = ts
+                  run(["git", "commit", "--allow-empty", "-m", f"chore: daily activity update ({day.isoformat()})"], env=env)
+                  utc_dates.add(day)
+                  wib_dates.add(day)
+                  created += 1
+
+          is_manual = "${{ github.event_name }}" == "workflow_dispatch"
+          if is_manual or today_wib not in wib_dates or today_utc not in utc_dates:
+              os.makedirs(".github", exist_ok=True)
+              with open(".github/daily-activity.md", "w", encoding="utf-8") as f:
+                  f.write(
+                      f"Last automated activity: {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')} "
+                      f"({now_wib.strftime('%Y-%m-%d %H:%M:%S WIB')})\n"
+                  )
+              run(["git", "add", ".github/daily-activity.md"])
+              diff = subprocess.run(["git", "diff", "--cached", "--quiet"])
+              if diff.returncode != 0:
+                  run(["git", "commit", "-m", "chore: daily activity update"])
+                  created += 1
+
+          if created > 0:
+              run(["git", "pull", "--rebase", "origin", "main"])
+              run(["git", "push"])
+          else:
+              print("All recent days (UTC & WIB) already covered. Skipping.")
+          EOF
 
 
 
